@@ -4,6 +4,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from bot.handlers import build_router
@@ -28,9 +29,22 @@ async def run_bot() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(build_router(service, formatter))
 
+    retry_delay = 3
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await bot.delete_webhook(drop_pending_updates=True)
+                retry_delay = 3
+                await dp.start_polling(bot)
+                break
+            except (TelegramNetworkError, OSError) as exc:
+                logging.warning(
+                    "сетевая ошибка (%s), повторное подключение через %s сек",
+                    exc,
+                    retry_delay,
+                )
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30)
     finally:
         await bot.session.close()
 

@@ -287,8 +287,8 @@ def stats_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="день", callback_data=StatsCb(period="day").pack()),
-                InlineKeyboardButton(text="неделя", callback_data=StatsCb(period="week").pack()),
-                InlineKeyboardButton(text="месяц", callback_data=StatsCb(period="month").pack()),
+                InlineKeyboardButton(text="7 дней", callback_data=StatsCb(period="week").pack()),
+                InlineKeyboardButton(text="30 дней", callback_data=StatsCb(period="month").pack()),
                 InlineKeyboardButton(text="всё", callback_data=StatsCb(period="all").pack()),
             ],
             [InlineKeyboardButton(text="меню", callback_data=MenuCb(action="home").pack())],
@@ -321,9 +321,24 @@ def demo_kb() -> InlineKeyboardMarkup:
                     text="загрузить демо", callback_data=DemoCb(action="load").pack()
                 ),
                 InlineKeyboardButton(
-                    text="очистить всё", callback_data=DemoCb(action="clear").pack()
+                    text="очистить всё", callback_data=DemoCb(action="clear_ask").pack()
                 ),
             ],
             [InlineKeyboardButton(text="меню", callback_data=MenuCb(action="home").pack())],
+        ]
+    )
+
+
+def demo_clear_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="да, очистить", callback_data=DemoCb(action="clear_yes").pack()
+                ),
+                InlineKeyboardButton(
+                    text="отмена", callback_data=MenuCb(action="demo").pack()
+                ),
+            ]
         ]
     )

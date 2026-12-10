@@ -1,4 +1,5 @@
-from datetime import date
+import asyncio
+from decimal import Decimal
 import math
 
 from aiogram import Bot, F, Router
@@ -21,6 +22,7 @@ from bot.keyboards import (
     choose_category_for_add_kb,
     date_step_kb,
     delete_confirm_kb,
+    demo_clear_confirm_kb,
     demo_kb,
     edit_category_kb,
     edit_fields_kb,
@@ -33,7 +35,7 @@ from bot.keyboards import (
     stats_kb,
 )
 from bot.states import AddExpenseState, CategoryState, EditExpenseState, SearchState
-from models.entities import Expense, ValidationError
+from models.entities import Expense, ValidationError, bishkek_today
 from services.expense_service import ExpenseService
 from services.formatters import TextFormatter
 
@@ -42,8 +44,40 @@ SORT_CYCLE = ("date_desc", "date_asc", "amount_desc", "amount_asc")
 PAGE_SIZE = 5
 
 
+# однократное сохранение расхода под блокировкой для защиты от двойного нажатия
+async def save_pending_expense(
+    service: ExpenseService,
+    state: FSMContext,
+    user_id: int,
+    note: str,
+    lock: asyncio.Lock,
+) -> Expense | None:
+    async with lock:
+        data = await state.get_data()
+        if not data.get("add_pending"):
+            return None
+        created = service.add_expense(
+            user_id=user_id,
+            category_id=data["add_cat_id"],
+            amount=data["add_amount"],
+            spent_at=data["add_date"],
+            note=note,
+        )
+        await state.update_data(add_pending=False)
+        await state.set_state(None)
+        return created
+
+
 def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
     router = Router()
+    user_locks: dict[int, asyncio.Lock] = {}
+
+    def get_user_lock(user_id: int) -> asyncio.Lock:
+        lock = user_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            user_locks[user_id] = lock
+        return lock
 
     # обновление активного сообщения бота для поддержания чистого чата
     async def render_panel(
@@ -178,7 +212,7 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
                 user_id=message.from_user.id,
                 category_id=1,
                 amount=message.text or "",
-                spent_at=date.today(),
+                spent_at=bishkek_today(),
             )
         except ValidationError as exc:
             text = (
@@ -191,7 +225,7 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
             )
             return
 
-        await state.update_data(add_amount=probe.amount)
+        await state.update_data(add_amount=str(probe.amount), add_pending=False)
         await state.set_state(AddExpenseState.category)
         categories = service.list_categories(message.from_user.id)
         text = (
@@ -222,10 +256,11 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
         await state.update_data(add_cat_id=cat.id, add_cat_name=cat.name)
         await state.set_state(AddExpenseState.spent_at)
         data = await state.get_data()
+        amount_val = Decimal(data["add_amount"])
         text = (
             "<b>Добавление расхода</b>\n"
             "---------------\n"
-            f"сумма: <code>{fmt.format_amount(data['add_amount'])}</code>\n"
+            f"сумма: <code>{fmt.format_amount(amount_val)}</code>\n"
             f"категория: <code>{cat.name}</code>\n"
             "шаг 3/4: нажмите 'сегодня' или введите дату (пример: 08.12.2026)"
         )
@@ -243,14 +278,15 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
         if not callback.message or not callback.bot:
             return
         await callback.answer()
-        today = date.today()
-        await state.update_data(add_date=today.isoformat())
+        today = bishkek_today()
+        await state.update_data(add_date=today.isoformat(), add_pending=True)
         await state.set_state(AddExpenseState.note)
         data = await state.get_data()
+        amount_val = Decimal(data["add_amount"])
         text = (
             "<b>Добавление расхода</b>\n"
             "---------------\n"
-            f"сумма: <code>{fmt.format_amount(data['add_amount'])}</code>\n"
+            f"сумма: <code>{fmt.format_amount(amount_val)}</code>\n"
             f"категория: <code>{data['add_cat_name']}</code>\n"
             f"дата: <code>{fmt.format_date(today)}</code>\n"
             "шаг 4/4: введите комментарий или нажмите 'пропустить'"
@@ -287,13 +323,14 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
             )
             return
 
-        await state.update_data(add_date=probe.spent_at.isoformat())
+        await state.update_data(add_date=probe.spent_at.isoformat(), add_pending=True)
         await state.set_state(AddExpenseState.note)
         data = await state.get_data()
+        amount_val = Decimal(data["add_amount"])
         text = (
             "<b>Добавление расхода</b>\n"
             "---------------\n"
-            f"сумма: <code>{fmt.format_amount(data['add_amount'])}</code>\n"
+            f"сумма: <code>{fmt.format_amount(amount_val)}</code>\n"
             f"категория: <code>{data['add_cat_name']}</code>\n"
             f"дата: <code>{fmt.format_date(probe.spent_at)}</code>\n"
             "шаг 4/4: введите комментарий или нажмите 'пропустить'"
@@ -306,16 +343,17 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
     async def cb_add_skip_note(callback: CallbackQuery, state: FSMContext) -> None:
         if not callback.message or not callback.bot:
             return
-        await callback.answer()
-        data = await state.get_data()
-        created = service.add_expense(
+        created = await save_pending_expense(
+            service=service,
+            state=state,
             user_id=callback.from_user.id,
-            category_id=data["add_cat_id"],
-            amount=data["add_amount"],
-            spent_at=data["add_date"],
             note="",
+            lock=get_user_lock(callback.from_user.id),
         )
-        await state.set_state(None)
+        if created is None:
+            await callback.answer("запись уже сохранена")
+            return
+        await callback.answer()
         await render_panel(
             callback.bot,
             callback.message.chat.id,
@@ -330,14 +368,13 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
         if not message.from_user or not message.bot:
             return
         await safe_delete_user_msg(message)
-        data = await state.get_data()
         try:
-            created = service.add_expense(
+            created = await save_pending_expense(
+                service=service,
+                state=state,
                 user_id=message.from_user.id,
-                category_id=data["add_cat_id"],
-                amount=data["add_amount"],
-                spent_at=data["add_date"],
                 note=message.text or "",
+                lock=get_user_lock(message.from_user.id),
             )
         except ValidationError as exc:
             text = (
@@ -350,7 +387,8 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
             )
             return
 
-        await state.set_state(None)
+        if created is None:
+            return
         await render_panel(
             message.bot,
             message.chat.id,
@@ -816,12 +854,35 @@ def build_router(service: ExpenseService, fmt: TextFormatter) -> Router:
     ) -> None:
         if not callback.message or not callback.bot:
             return
-        if callback_data.action == "load":
-            added = service.load_demo_data(callback.from_user.id)
-            await callback.answer(f"добавлено записей: {added}")
-        elif callback_data.action == "clear":
-            removed = service.clear_expenses(callback.from_user.id)
-            await callback.answer(f"удалено записей: {removed}")
+        if callback_data.action == "clear_ask":
+            await callback.answer()
+            text = (
+                "<b>Очистка расходов</b>\n"
+                "---------------\n"
+                "удалить все записи расходов без возможности отмены?"
+            )
+            await render_panel(
+                callback.bot,
+                callback.message.chat.id,
+                state,
+                text,
+                demo_clear_confirm_kb(),
+                callback.message.message_id,
+            )
+            return
+
+        async with get_user_lock(callback.from_user.id):
+            if callback_data.action == "load":
+                added = service.load_demo_data(callback.from_user.id)
+                notice = (
+                    f"добавлено записей: {added}"
+                    if added > 0
+                    else "демо-данные уже загружены"
+                )
+                await callback.answer(notice)
+            elif callback_data.action == "clear_yes":
+                removed = service.clear_expenses(callback.from_user.id)
+                await callback.answer(f"удалено записей: {removed}")
 
         await show_main_menu(
             callback.bot,

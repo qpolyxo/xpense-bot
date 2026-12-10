@@ -1,10 +1,11 @@
-from contextlib import contextmanager
 from collections.abc import Iterator
-from datetime import date, datetime
+from contextlib import contextmanager
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 
-from models.entities import Category, Expense
+from models.entities import Category, Expense, bishkek_now
 
 DEFAULT_CATEGORIES = (
     "еда",
@@ -22,6 +23,7 @@ def _py_lower(value: str | None) -> str:
 
 
 class DatabaseManager:
+    # инициализация пути к sqlite и создание таблиц
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -29,11 +31,12 @@ class DatabaseManager:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.create_function("py_lower", 1, _py_lower)
         try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.create_function("py_lower", 1, _py_lower)
             with conn:
                 yield conn
         finally:
@@ -55,15 +58,44 @@ class DatabaseManager:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL,
                     category_id INTEGER NOT NULL,
-                    amount REAL NOT NULL,
+                    amount_tiyin INTEGER NOT NULL,
                     spent_at TEXT NOT NULL,
                     note TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(category_id) REFERENCES categories(id) ON DELETE RESTRICT
                 );
-
+                """
+            )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(expenses)").fetchall()}
+            if "amount" in cols and "amount_tiyin" not in cols:
+                conn.executescript(
+                    """
+                    CREATE TABLE expenses_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        category_id INTEGER NOT NULL,
+                        amount_tiyin INTEGER NOT NULL,
+                        spent_at TEXT NOT NULL,
+                        note TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(category_id) REFERENCES categories(id) ON DELETE RESTRICT
+                    );
+                    INSERT INTO expenses_new (
+                        id, user_id, category_id, amount_tiyin, spent_at, note, created_at
+                    )
+                    SELECT
+                        id, user_id, category_id,
+                        CAST(ROUND(amount * 100) AS INTEGER),
+                        spent_at, note, created_at
+                    FROM expenses;
+                    DROP TABLE expenses;
+                    ALTER TABLE expenses_new RENAME TO expenses;
+                    """
+                )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_expenses_user_date
-                ON expenses(user_id, spent_at DESC);
+                ON expenses(user_id, spent_at DESC)
                 """
             )
 
@@ -150,7 +182,7 @@ class DatabaseManager:
             category.id = cursor.lastrowid
         return category
 
-    # перенос расходов в категорию "прочее" перед удалением пользовательской категории
+    # перенос расходов в категорию «прочее» перед удалением пользовательской категории
     def delete_category(self, user_id: int, category_id: int) -> bool:
         with self._connect() as conn:
             target = conn.execute(
@@ -176,17 +208,19 @@ class DatabaseManager:
 
     def add_expense(self, expense: Expense) -> Expense:
         expense.validate()
-        now_iso = datetime.now().isoformat(timespec="seconds")
+        now_iso = bishkek_now().isoformat(timespec="seconds")
         with self._connect() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO expenses (user_id, category_id, amount, spent_at, note, created_at)
+                INSERT INTO expenses (
+                    user_id, category_id, amount_tiyin, spent_at, note, created_at
+                )
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     expense.user_id,
                     expense.category_id,
-                    expense.amount,
+                    expense.amount_tiyin,
                     expense.spent_at.isoformat(),
                     expense.note,
                     now_iso,
@@ -195,12 +229,33 @@ class DatabaseManager:
             expense.id = cursor.lastrowid
         return self.get_expense(expense.user_id, expense.id) or expense
 
+    def has_expense(
+        self,
+        user_id: int,
+        category_id: int,
+        amount_tiyin: int,
+        spent_at: date,
+        note: str,
+    ) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM expenses
+                WHERE user_id = ? AND category_id = ? AND amount_tiyin = ?
+                  AND spent_at = ? AND note = ?
+                LIMIT 1
+                """,
+                (user_id, category_id, amount_tiyin, spent_at.isoformat(), note),
+            ).fetchone()
+        return row is not None
+
     def get_expense(self, user_id: int, expense_id: int) -> Expense | None:
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT e.id, e.user_id, e.category_id, c.name AS category_name,
-                       e.amount, e.spent_at, e.note
+                       e.amount_tiyin, e.spent_at, e.note
                 FROM expenses e
                 JOIN categories c ON c.id = e.category_id
                 WHERE e.id = ? AND e.user_id = ?
@@ -217,12 +272,12 @@ class DatabaseManager:
             conn.execute(
                 """
                 UPDATE expenses
-                SET category_id = ?, amount = ?, spent_at = ?, note = ?
+                SET category_id = ?, amount_tiyin = ?, spent_at = ?, note = ?
                 WHERE id = ? AND user_id = ?
                 """,
                 (
                     expense.category_id,
-                    expense.amount,
+                    expense.amount_tiyin,
                     expense.spent_at.isoformat(),
                     expense.note,
                     expense.id,
@@ -280,8 +335,8 @@ class DatabaseManager:
         order_map = {
             "date_desc": "e.spent_at DESC, e.id DESC",
             "date_asc": "e.spent_at ASC, e.id ASC",
-            "amount_desc": "e.amount DESC, e.id DESC",
-            "amount_asc": "e.amount ASC, e.id ASC",
+            "amount_desc": "e.amount_tiyin DESC, e.id DESC",
+            "amount_asc": "e.amount_tiyin ASC, e.id ASC",
         }
         order_sql = order_map.get(sort_by, order_map["date_desc"])
 
@@ -300,7 +355,7 @@ class DatabaseManager:
             rows = conn.execute(
                 f"""
                 SELECT e.id, e.user_id, e.category_id, c.name AS category_name,
-                       e.amount, e.spent_at, e.note
+                       e.amount_tiyin, e.spent_at, e.note
                 FROM expenses e
                 JOIN categories c ON c.id = e.category_id
                 WHERE {where_sql}
@@ -317,7 +372,7 @@ class DatabaseManager:
         user_id: int,
         start_date: date | None = None,
         end_date: date | None = None,
-    ) -> float:
+    ) -> Decimal:
         conditions = ["user_id = ?"]
         params: list[object] = [user_id]
         if start_date is not None:
@@ -330,17 +385,18 @@ class DatabaseManager:
 
         with self._connect() as conn:
             row = conn.execute(
-                f"SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE {where_sql}",
+                f"SELECT COALESCE(SUM(amount_tiyin), 0) AS total FROM expenses WHERE {where_sql}",
                 params,
             ).fetchone()
-        return float(row["total"]) if row else 0.0
+        total_tiyin = int(row["total"]) if row else 0
+        return Decimal(total_tiyin) / Decimal(100)
 
     def sum_by_category(
         self,
         user_id: int,
         start_date: date | None = None,
         end_date: date | None = None,
-    ) -> list[tuple[str, float]]:
+    ) -> list[tuple[str, Decimal]]:
         conditions = ["e.user_id = ?"]
         params: list[object] = [user_id]
         if start_date is not None:
@@ -354,7 +410,7 @@ class DatabaseManager:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT c.name AS category_name, COALESCE(SUM(e.amount), 0) AS total
+                SELECT c.name AS category_name, COALESCE(SUM(e.amount_tiyin), 0) AS total
                 FROM expenses e
                 JOIN categories c ON c.id = e.category_id
                 WHERE {where_sql}
@@ -363,14 +419,40 @@ class DatabaseManager:
                 """,
                 params,
             ).fetchall()
-        return [(row["category_name"], float(row["total"])) for row in rows]
+        return [(row["category_name"], Decimal(int(row["total"])) / Decimal(100)) for row in rows]
+
+    # резервное копирование и восстановление базы через встроенный механизм sqlite
+    def backup_database(self, backup_path: str) -> str:
+        target = Path(backup_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        src = sqlite3.connect(self._db_path, timeout=10.0)
+        dst = sqlite3.connect(str(target), timeout=10.0)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return str(target)
+
+    def restore_database(self, backup_path: str) -> None:
+        source = Path(backup_path)
+        if not source.exists():
+            raise FileNotFoundError(f"файл резервной копии не найден: {backup_path}")
+        src = sqlite3.connect(str(source), timeout=10.0)
+        dst = sqlite3.connect(self._db_path, timeout=10.0)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        self._init_schema()
 
     @staticmethod
     def _row_to_expense(row: sqlite3.Row) -> Expense:
         return Expense(
             user_id=row["user_id"],
             category_id=row["category_id"],
-            amount=row["amount"],
+            amount=Decimal(int(row["amount_tiyin"])) / Decimal(100),
             spent_at=row["spent_at"],
             note=row["note"],
             category_name=row["category_name"],

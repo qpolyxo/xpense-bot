@@ -1,10 +1,32 @@
 from abc import ABC, abstractmethod
-from datetime import date, datetime
-import math
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class ValidationError(ValueError):
     pass
+
+
+# получение часового пояса кыргызстана с резервным смещением utc+6 для windows
+def get_bishkek_tz() -> tzinfo:
+    try:
+        return ZoneInfo("Asia/Bishkek")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=6))
+
+
+def bishkek_now(utc_now: datetime | None = None) -> datetime:
+    tz = get_bishkek_tz()
+    if utc_now is None:
+        return datetime.now(tz)
+    if utc_now.tzinfo is None:
+        utc_now = utc_now.replace(tzinfo=timezone.utc)
+    return utc_now.astimezone(tz)
+
+
+def bishkek_today(utc_now: datetime | None = None) -> date:
+    return bishkek_now(utc_now).date()
 
 
 # базовый абстрактный класс для сущностей учёта расходов
@@ -96,7 +118,7 @@ class Expense(BaseEntity):
         self,
         user_id: int,
         category_id: int,
-        amount: float | int | str,
+        amount: Decimal | float | int | str,
         spent_at: date | str,
         note: str = "",
         category_name: str = "",
@@ -106,8 +128,8 @@ class Expense(BaseEntity):
         self._user_id = user_id
         self._category_id = category_id
         self._category_name = category_name
-        self._amount = 0.0
-        self._spent_at = date.today()
+        self._amount = Decimal("0.00")
+        self._spent_at = bishkek_today()
         self._note = ""
         self.amount = amount
         self.spent_at = spent_at
@@ -136,24 +158,33 @@ class Expense(BaseEntity):
         self._category_name = value.strip().lower()
 
     @property
-    def amount(self) -> float:
+    def amount(self) -> Decimal:
         return self._amount
 
-    # парсинг и валидация суммы расхода
+    @property
+    def amount_tiyin(self) -> int:
+        return int(self._amount * 100)
+
+    # парсинг и валидация суммы расхода через decimal до двух знаков после запятой
     @amount.setter
-    def amount(self, value: float | int | str) -> None:
+    def amount(self, value: Decimal | float | int | str) -> None:
         raw = str(value).strip().replace(" ", "").replace(",", ".")
         try:
-            parsed = float(raw)
-        except ValueError as exc:
+            parsed = Decimal(raw)
+        except InvalidOperation as exc:
             raise ValidationError(
                 "неверная сумма, введите число больше нуля (пример: 250 или 150.5)"
             ) from exc
-        if not math.isfinite(parsed) or parsed <= 0 or parsed > 100_000_000:
+        if not parsed.is_finite() or parsed <= Decimal("0") or parsed > Decimal("100000000"):
             raise ValidationError(
                 "сумма должна быть больше нуля и до 100 000 000 (пример: 250 или 150.5)"
             )
-        self._amount = round(parsed, 2)
+        quantized = parsed.quantize(Decimal("0.01"))
+        if parsed != quantized:
+            raise ValidationError(
+                "допускается не более двух знаков после запятой (пример: 250 или 150.55)"
+            )
+        self._amount = quantized
 
     @property
     def spent_at(self) -> date:
@@ -219,41 +250,41 @@ class PeriodStats(BaseEntity):
     # хранение агрегированной статистики по периодам и категориям
     def __init__(
         self,
-        all_time: float,
-        month: float,
-        week: float,
-        day: float,
-        by_category: list[tuple[str, float, float]],
+        all_time: Decimal,
+        month: Decimal,
+        week: Decimal,
+        day: Decimal,
+        by_category: list[tuple[str, Decimal, Decimal]],
     ) -> None:
         super().__init__(None)
-        self._all_time = round(all_time, 2)
-        self._month = round(month, 2)
-        self._week = round(week, 2)
-        self._day = round(day, 2)
+        self._all_time = all_time.quantize(Decimal("0.01"))
+        self._month = month.quantize(Decimal("0.01"))
+        self._week = week.quantize(Decimal("0.01"))
+        self._day = day.quantize(Decimal("0.01"))
         self._by_category = by_category
 
     @property
-    def all_time(self) -> float:
+    def all_time(self) -> Decimal:
         return self._all_time
 
     @property
-    def month(self) -> float:
+    def month(self) -> Decimal:
         return self._month
 
     @property
-    def week(self) -> float:
+    def week(self) -> Decimal:
         return self._week
 
     @property
-    def day(self) -> float:
+    def day(self) -> Decimal:
         return self._day
 
     @property
-    def by_category(self) -> list[tuple[str, float, float]]:
+    def by_category(self) -> list[tuple[str, Decimal, Decimal]]:
         return self._by_category
 
     def validate(self) -> None:
-        if any(val < 0 for val in (self._all_time, self._month, self._week, self._day)):
+        if any(val < Decimal("0") for val in (self._all_time, self._month, self._week, self._day)):
             raise ValidationError("итоги статистики не могут быть отрицательными")
 
     def to_dict(self) -> dict:
@@ -267,6 +298,6 @@ class PeriodStats(BaseEntity):
 
     def format_line(self) -> str:
         return (
-            f"всё время: {self._all_time} | месяц: {self._month} | "
-            f"неделя: {self._week} | день: {self._day}"
+            f"всё время: {self._all_time} | 30 дней: {self._month} | "
+            f"7 дней: {self._week} | день: {self._day}"
         )

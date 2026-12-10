@@ -1,7 +1,8 @@
 from datetime import date, timedelta
+from decimal import Decimal
 
 from database.db import DatabaseManager
-from models.entities import Category, Expense, PeriodStats, ValidationError
+from models.entities import Category, Expense, PeriodStats, ValidationError, bishkek_today
 
 
 class ExpenseService:
@@ -32,7 +33,7 @@ class ExpenseService:
         self,
         user_id: int,
         category_id: int,
-        amount: float | int | str,
+        amount: Decimal | float | int | str,
         spent_at: date | str,
         note: str = "",
     ) -> Expense:
@@ -58,7 +59,7 @@ class ExpenseService:
         user_id: int,
         expense_id: int,
         category_id: int | None = None,
-        amount: float | int | str | None = None,
+        amount: Decimal | float | int | str | None = None,
         spent_at: date | str | None = None,
         note: str | None = None,
     ) -> Expense:
@@ -88,7 +89,7 @@ class ExpenseService:
     def _period_bounds(
         self, period: str, today: date | None = None
     ) -> tuple[date | None, date | None]:
-        ref = today or date.today()
+        ref = today or bishkek_today()
         if period == "day":
             return ref, ref
         if period == "week":
@@ -131,7 +132,7 @@ class ExpenseService:
         today: date | None = None,
     ) -> PeriodStats:
         self._db.ensure_default_categories(user_id)
-        ref = today or date.today()
+        ref = today or bishkek_today()
         all_time = self._db.sum_expenses(user_id)
         month_total = self._db.sum_expenses(user_id, ref - timedelta(days=29), ref)
         week_total = self._db.sum_expenses(user_id, ref - timedelta(days=6), ref)
@@ -139,12 +140,14 @@ class ExpenseService:
 
         b_start, b_end = self._period_bounds(breakdown_period, ref)
         raw_categories = self._db.sum_by_category(user_id, b_start, b_end)
-        breakdown_sum = sum(total for _, total in raw_categories)
+        breakdown_sum = sum((total for _, total in raw_categories), Decimal("0.00"))
         by_category = [
             (
                 name,
-                round(total, 2),
-                round((total / breakdown_sum) * 100, 1) if breakdown_sum > 0 else 0.0,
+                total.quantize(Decimal("0.01")),
+                ((total / breakdown_sum) * Decimal("100")).quantize(Decimal("0.1"))
+                if breakdown_sum > Decimal("0")
+                else Decimal("0.0"),
             )
             for name, total in raw_categories
         ]
@@ -156,25 +159,28 @@ class ExpenseService:
             by_category=by_category,
         )
 
-    # заполнение базы тестовыми расходами
+    # заполнение базы тестовыми расходами без дублирования уже загруженных записей
     def load_demo_data(self, user_id: int, today: date | None = None) -> int:
         self._db.ensure_default_categories(user_id)
-        ref = today or date.today()
+        ref = today or bishkek_today()
         categories = {cat.name: cat.id for cat in self._db.list_categories(user_id)}
         samples = [
-            ("еда", 320, ref, "обед"),
-            ("транспорт", 120, ref, "автобуссы"),
-            ("еда", 850.5, ref - timedelta(days=2), "продукты в магазине"),
-            ("развлечения", 600, ref - timedelta(days=4), "билеты на каток"),
-            ("здоровье", 1400, ref - timedelta(days=6), "аптека"),
-            ("одежда", 2500, ref - timedelta(days=12), "ботинки"),
-            ("жильё", 12000, ref - timedelta(days=18), "аренда и услуги"),
-            ("прочее", 450, ref - timedelta(days=35), "канцелярия"),
+            ("еда", Decimal("320.00"), ref, "обед"),
+            ("транспорт", Decimal("120.00"), ref, "автобуссы"),
+            ("еда", Decimal("850.50"), ref - timedelta(days=2), "продукты в магазине"),
+            ("развлечения", Decimal("600.00"), ref - timedelta(days=4), "билеты на каток"),
+            ("здоровье", Decimal("1400.00"), ref - timedelta(days=6), "аптека"),
+            ("одежда", Decimal("2500.00"), ref - timedelta(days=12), "ботинки"),
+            ("жильё", Decimal("12000.00"), ref - timedelta(days=18), "аренда и услуги"),
+            ("прочее", Decimal("450.00"), ref - timedelta(days=35), "канцелярия"),
         ]
         added = 0
         for cat_name, amount, spent_at, note in samples:
             cat_id = categories.get(cat_name) or categories.get("прочее")
             if cat_id is None:
+                continue
+            amount_tiyin = int(amount * 100)
+            if self._db.has_expense(user_id, cat_id, amount_tiyin, spent_at, note):
                 continue
             self.add_expense(
                 user_id=user_id,

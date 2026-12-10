@@ -1,12 +1,13 @@
 from datetime import date
+from decimal import Decimal
 import html
 
 from models.entities import Category, Expense, PeriodStats
 
 PERIOD_LABELS = {
     "all": "всё время",
-    "month": "месяц",
-    "week": "неделя",
+    "month": "30 дней",
+    "week": "7 дней",
     "day": "день",
 }
 
@@ -23,7 +24,7 @@ class TextFormatter:
         self._currency = currency
 
     # форматирование суммы с пробелами и отбрасыванием лишних нулей
-    def format_amount(self, amount: float) -> str:
+    def format_amount(self, amount: Decimal | float | int) -> str:
         text = f"{amount:,.2f}".replace(",", " ").rstrip("0").rstrip(".")
         return f"{text} {self._currency}"
 
@@ -36,19 +37,19 @@ class TextFormatter:
             "<b>Главное меню</b>\n"
             "---------------\n"
             f"расходы за день: <code>{self.format_amount(stats.day)}</code>\n"
-            f"расходы за месяц: <code>{self.format_amount(stats.month)}</code>\n\n"
+            f"расходы за 30 дней: <code>{self.format_amount(stats.month)}</code>\n\n"
             "выберите действие:"
         )
 
     def statistics(self, stats: PeriodStats, breakdown_period: str) -> str:
-        period_name = PERIOD_LABELS.get(breakdown_period, "месяц")
+        period_name = PERIOD_LABELS.get(breakdown_period, "30 дней")
         lines = [
             "<b>Статистика</b>",
             "---------------",
             f"за всё время: <code>{self.format_amount(stats.all_time)}</code>",
             "",
-            f"за месяц: <code>{self.format_amount(stats.month)}</code>",
-            f"за неделю: <code>{self.format_amount(stats.week)}</code>",
+            f"за 30 дней: <code>{self.format_amount(stats.month)}</code>",
+            f"за 7 дней: <code>{self.format_amount(stats.week)}</code>",
             f"за день: <code>{self.format_amount(stats.day)}</code>",
             "",
             f"<b>По категориям</b> ({period_name})",
